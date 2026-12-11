@@ -38,7 +38,8 @@ context osvvm_axi4.Axi4Context;
 
 entity axi4_Mux_TestHarness is
 	generic(
-		TRANSACTIONS : natural := 0
+		TRANSACTIONS           : natural  := 0;
+		NUM_OUTSTANDING_PER_ID : positive := 1
 	);
 end entity;
 
@@ -54,7 +55,8 @@ architecture Harness of axi4_Mux_TestHarness is
 	component TestControl is
 		generic (
 			AXI_ADDR_WIDTH : natural;
-			AXI_DATA_WIDTH : natural
+			AXI_DATA_WIDTH : natural;
+			NUM_OUTSTANDING_PER_ID : positive := 1
 		);
 		port (
 			Clock         : in  std_logic;
@@ -173,7 +175,8 @@ begin
 	TestControl_inst : TestControl
 	generic map(
 		AXI_ADDR_WIDTH => AXI_ADDR_WIDTH,
-		AXI_DATA_WIDTH => AXI_DATA_WIDTH
+		AXI_DATA_WIDTH => AXI_DATA_WIDTH,
+		NUM_OUTSTANDING_PER_ID => NUM_OUTSTANDING_PER_ID
 	)
 	port map
 	(
@@ -237,7 +240,9 @@ begin
 		PIPELINE_IN => (In_M2S'range => 0),
 		PIPELINE_OUT => 0,
 		NUM_OUTSTANDING_READS  => TRANSACTIONS,
-		NUM_OUTSTANDING_WRITES => TRANSACTIONS
+		NUM_OUTSTANDING_WRITES => TRANSACTIONS,
+		NUM_OUTSTANDING_READS_PER_ID  => NUM_OUTSTANDING_PER_ID,
+		NUM_OUTSTANDING_WRITES_PER_ID => NUM_OUTSTANDING_PER_ID
 	)
 	port map
 	(

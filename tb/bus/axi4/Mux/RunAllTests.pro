@@ -30,3 +30,10 @@ analyze axi4_Mux_TestHarness.vhdl
 RunTest TC_SimpleReadWrite.vhdl [generic TRANSACTIONS 1]
 RunTest TC_SimpleReadWrite_multiID.vhdl
 RunTest TC_SimpleReadWrite_multiID_randDelay.vhdl
+
+# Same-ID ordering with an out-of-order subordinate
+analyze TC_SameID_OutOfOrder.vhdl
+TestName TC_SameID_OutOfOrder
+simulate TC_SameID_OutOfOrder
+TestName TC_SameID_OutOfOrder_PerID4
+simulate TC_SameID_OutOfOrder [generic NUM_OUTSTANDING_PER_ID 4]

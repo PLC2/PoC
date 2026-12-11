@@ -15,6 +15,18 @@
 -- The subordinate must support the given number of ID's to work. Leave
 -- NUM_OUTSTANDING_* at init value 0 to generate ID's of the full ID-width
 -- (2**ID-width).
+-- Transaction ordering: AXI requires responses with the same ID of one manager
+-- port to return in order. A port's input ID together with the port index is
+-- looked up in the out-of-order buffer (dstruct_OutOfOrderBuffer, tag lookup):
+--  * NUM_OUTSTANDING_READS/WRITES_PER_ID = 1 (default): a transaction with an
+--    ID that is still outstanding on the same port waits until its response
+--    has been received. The bus pauses meanwhile. This is safe for every
+--    topology behind the mux, including interconnects that route equal IDs to
+--    different subordinates.
+--  * NUM_OUTSTANDING_READS/WRITES_PER_ID > 1: up to this many transactions of
+--    one {port, ID} share one output ID. The subordinate keeps their order.
+--    Only use this if everything behind the mux keeps same-ID order, also
+--    across subordinates.
 -- PIPELINE_IN and PIPELINE_OUT provide the settings for input and ouput
 -- pipelining stages as a timing relaxantion setting.
 -- The inputs are arbitrated in a round-robin fashion for all active data
@@ -58,10 +70,12 @@ use     work.axi4stream.all;
 
 entity axi4_Mux is
 	generic(
-		PIPELINE_IN            : natural_vector  := (0 => 0);
-		PIPELINE_OUT           : natural   := 0;
-		NUM_OUTSTANDING_READS  : natural   := 0; -- if zero, use full ID width (2**ID)
-		NUM_OUTSTANDING_WRITES : natural   := 0  -- if zero, use full ID width (2**ID)
+		PIPELINE_IN                   : natural_vector  := (0 => 0);
+		PIPELINE_OUT                  : natural   := 0;
+		NUM_OUTSTANDING_READS         : natural   := 0; -- if zero, use full ID width (2**ID)
+		NUM_OUTSTANDING_WRITES        : natural   := 0; -- if zero, use full ID width (2**ID)
+		NUM_OUTSTANDING_READS_PER_ID  : positive  := 1; -- outstanding reads per {port, ID}, see description
+		NUM_OUTSTANDING_WRITES_PER_ID : positive  := 1  -- outstanding writes per {port, ID}, see description
 	);
 	port (
 		Clock             : in  std_logic;
@@ -161,6 +175,7 @@ begin
 		-- Put Port
 		signal Put      : std_logic;
 		signal Full     : std_logic;
+		signal PutReady : std_logic;
 		signal DataIn   : std_logic_vector(PORT_BITS + In_AW_ID_BITS - 1 downto 0);
 		signal IndexOut : unsigned(log2ceilnz(ite(NUM_OUTSTANDING_WRITES = 0, 2**Out_AW_ID_BITS, NUM_OUTSTANDING_WRITES)) - 1 downto 0);
 		-- Get Port
@@ -212,28 +227,34 @@ begin
 
 			case State is
 				when ST_Idle =>
-					if (RequestWithSelf = '1') and (Full = '0') then
+					if (RequestWithSelf = '1') then
 						Arbitrate <= '1';
 						NextState <= ST_Dataflow;
 					end if;
 
 				when ST_Dataflow =>
-					-- Arbitrated is always set a clock cycle after request
 					Out_M2S_write      <= IDResize(In_M2S_write(to_integer(GrantIndex)), Out_AW_ID_BITS, Out_AR_ID_BITS);
 					In_S2M_write(to_integer(GrantIndex)) <= IDResize(Out_S2M_write, In_AW_ID_BITS, In_AR_ID_BITS);
+
+					-- Hold address and data until the OoO buffer accepts {port, AWID}:
+					-- a free index, or a same-ID entry with a free reference.
+					Out_M2S_write.AWValid <= In_M2S_write(to_integer(GrantIndex)).AWValid and PutReady;
+					Out_M2S_write.WValid  <= In_M2S_write(to_integer(GrantIndex)).WValid  and PutReady;
+					In_S2M_write(to_integer(GrantIndex)).AWReady <= Out_S2M_write.AWReady and PutReady;
+					In_S2M_write(to_integer(GrantIndex)).WReady  <= Out_S2M_write.WReady  and PutReady;
 
 					DataIn(In_AW_ID_BITS -1 downto 0)                         <= In_M2S_write(to_integer(GrantIndex)).AWID;
 					DataIn(PORT_BITS + In_AW_ID_BITS -1 downto In_AW_ID_BITS) <= std_logic_vector(GrantIndex);
 
-					if (Out_S2M_write.AWReady and In_M2S_write(to_integer(GrantIndex)).WValid and In_M2S_write(to_integer(GrantIndex)).WLast and Out_S2M_write.WReady) = '1' then --Write Data and Address finished at the same time, AW Valid was set and checked in Idle state
+					if (PutReady and Out_S2M_write.AWReady and In_M2S_write(to_integer(GrantIndex)).WValid and In_M2S_write(to_integer(GrantIndex)).WLast and Out_S2M_write.WReady) = '1' then --Write Data and Address finished at the same time, AW Valid was set and checked in Idle state
 						Put       <= '1';
-						NextState <= ST_Idle; -- We need always to go to Idle, because we put the data into OoO-buffer in this CC and full is updated in next CC
+						NextState <= ST_Idle; -- We need always to go to Idle, because we put the data into OoO-buffer in this CC and PutReady is updated in next CC
 
-					elsif Out_S2M_write.AWReady = '1' then -- We transmitted the Write Address
+					elsif (PutReady and Out_S2M_write.AWReady) = '1' then -- We transmitted the Write Address
 						Put       <= '1';
 						NextState <= ST_DataOnly;
 
-					elsif (In_M2S_write(to_integer(GrantIndex)).WValid and In_M2S_write(to_integer(GrantIndex)).WLast and Out_S2M_write.WReady) = '1' then -- We transmitted the Write Data
+					elsif (PutReady and In_M2S_write(to_integer(GrantIndex)).WValid and In_M2S_write(to_integer(GrantIndex)).WLast and Out_S2M_write.WReady) = '1' then -- We transmitted the Write Data
 						NextState <= ST_AddressOnly;
 					end if;
 
@@ -244,7 +265,7 @@ begin
 					In_S2M_write(to_integer(GrantIndex)).AWReady <= '0';
 
 					if (In_M2S_write(to_integer(GrantIndex)).WValid and In_M2S_write(to_integer(GrantIndex)).WLast and Out_S2M_write.WReady) = '1' then -- We transmitted the Write Data
-						if (RequestWithoutSelf = '1') and (Full = '0') then -- We have another request that can be processed immediately
+						if (RequestWithoutSelf = '1') then -- We have another request that can be processed immediately
 							Arbitrate <= '1';
 							NextState <= ST_Dataflow;
 						else
@@ -254,14 +275,16 @@ begin
 
 				when ST_AddressOnly =>
 					Out_M2S_write      <= IDResize(In_M2S_write(to_integer(GrantIndex)), Out_AW_ID_BITS, Out_AR_ID_BITS);
-					Out_M2S_write.WValid <= '0';
+					Out_M2S_write.AWValid <= In_M2S_write(to_integer(GrantIndex)).AWValid and PutReady;
+					Out_M2S_write.WValid  <= '0';
 					In_S2M_write(to_integer(GrantIndex)) <= IDResize(Out_S2M_write, In_AW_ID_BITS, In_AR_ID_BITS);
-					In_S2M_write(to_integer(GrantIndex)).WReady <= '0';
+					In_S2M_write(to_integer(GrantIndex)).AWReady <= Out_S2M_write.AWReady and PutReady;
+					In_S2M_write(to_integer(GrantIndex)).WReady  <= '0';
 
 					DataIn(In_AW_ID_BITS -1 downto 0)                         <= In_M2S_write(to_integer(GrantIndex)).AWID;
 					DataIn(PORT_BITS + In_AW_ID_BITS -1 downto In_AW_ID_BITS) <= std_logic_vector(GrantIndex);
 
-					if Out_S2M_write.AWReady = '1' then -- We transmitted the Write Address
+					if (PutReady and Out_S2M_write.AWReady) = '1' then -- We transmitted the Write Address
 						Put       <= '1';
 						NextState <= ST_Idle;
 					end if;
@@ -293,8 +316,10 @@ begin
 
 		Write_idx : entity work.dstruct_OutOfOrderBuffer
 		generic map(
-			DATA_BITS => PORT_BITS + In_AW_ID_BITS,
-			NUM_INDEX => ite(NUM_OUTSTANDING_WRITES = 0, 2**Out_AW_ID_BITS, NUM_OUTSTANDING_WRITES)
+			DATA_BITS      => PORT_BITS + In_AW_ID_BITS,
+			NUM_INDEX      => ite(NUM_OUTSTANDING_WRITES = 0, 2**Out_AW_ID_BITS, NUM_OUTSTANDING_WRITES),
+			TAG_BITS       => PORT_BITS + In_AW_ID_BITS, -- tag = {port, AWID}
+			MAX_REFERENCES => NUM_OUTSTANDING_WRITES_PER_ID
 		)
 		port map(
 			-- INPUTS
@@ -311,7 +336,11 @@ begin
 			Got      => Got,
 			Valid    => Valid,
 			IndexIn  => resize(unsigned(Out_S2M_write.BID), IndexOut'length),
-			DataOut  => DataOut
+			DataOut  => DataOut,
+
+			PutReady => PutReady,
+			TagHit   => open,
+			TagFull  => open
 		);
 
 		Arbiter : entity work.bus_Arbiter
@@ -345,19 +374,21 @@ begin
 		constant AR_Lock_POS    : natural := 8;
 		constant AR_QoS_POS     : natural := 9;
 		constant AR_Region_POS  : natural := 10;
+		constant AR_Port_POS    : natural := 11;
 
 		constant FORWARD_BIT_VEC : positive_vector := (
 			AR_Addr_POS    => Out_M2S.ARAddr'length,
 			AR_Len_POS     => Out_M2S.ARLen'length,
 			AR_Size_POS    => Out_M2S.ARSize'length,
 			AR_Burst_POS   => Out_M2S.ARBurst'length,
-			AR_ID_POS      => Out_M2S.ARID'length,
+			AR_ID_POS      => imax(1, In_AR_ID_BITS), -- input ARID, output ARID is the OoO buffer index
 			AR_User_POS    => Out_M2S.ARUser'length,
 			AR_Cache_POS   => Out_M2S.ARCache'length,
 			AR_Protect_POS => Out_M2S.ARProt'length,
 			AR_Lock_POS    => Out_M2S.ARLock'length,
 			AR_QoS_POS     => Out_M2S.ARQoS'length,
-			AR_Region_POS  => Out_M2S.ARRegion'length
+			AR_Region_POS  => Out_M2S.ARRegion'length,
+			AR_Port_POS    => PORT_BITS
 		);
 
 		-- IN Ports
@@ -371,6 +402,7 @@ begin
 		-- Put Port
 		signal Put      : std_logic;
 		signal Full     : std_logic;
+		signal PutReady : std_logic;
 		signal DataIn   : std_logic_vector(PORT_BITS + In_AR_ID_BITS - 1 downto 0);
 		signal IndexOut : unsigned(log2ceilnz(ite(NUM_OUTSTANDING_READS = 0, 2**Out_AR_ID_BITS, NUM_OUTSTANDING_READS)) - 1 downto 0);
 		-- Get Port
@@ -402,19 +434,20 @@ begin
 			ForwardDataIn(high(FORWARD_BIT_VEC, AR_Len_POS    ) downto low(FORWARD_BIT_VEC, AR_Len_POS    )) <= In_M2S_read(i).ARLen;
 			ForwardDataIn(high(FORWARD_BIT_VEC, AR_Size_POS   ) downto low(FORWARD_BIT_VEC, AR_Size_POS   )) <= In_M2S_read(i).ARSize;
 			ForwardDataIn(high(FORWARD_BIT_VEC, AR_Burst_POS  ) downto low(FORWARD_BIT_VEC, AR_Burst_POS  )) <= In_M2S_read(i).ARBurst;
-			ForwardDataIn(high(FORWARD_BIT_VEC, AR_ID_POS     ) downto low(FORWARD_BIT_VEC, AR_ID_POS     )) <= resize(std_logic_vector(IndexOut), Out_AR_ID_BITS);
+			ForwardDataIn(high(FORWARD_BIT_VEC, AR_ID_POS     ) downto low(FORWARD_BIT_VEC, AR_ID_POS     )) <= resize(In_M2S_read(i).ARID, FORWARD_BIT_VEC(AR_ID_POS));
 			ForwardDataIn(high(FORWARD_BIT_VEC, AR_User_POS   ) downto low(FORWARD_BIT_VEC, AR_User_POS   )) <= In_M2S_read(i).ARUser;
 			ForwardDataIn(high(FORWARD_BIT_VEC, AR_Cache_POS  ) downto low(FORWARD_BIT_VEC, AR_Cache_POS  )) <= In_M2S_read(i).ARCache;
 			ForwardDataIn(high(FORWARD_BIT_VEC, AR_Protect_POS) downto low(FORWARD_BIT_VEC, AR_Protect_POS)) <= In_M2S_read(i).ARProt;
 			ForwardDataIn(high(FORWARD_BIT_VEC, AR_Lock_POS   ) downto low(FORWARD_BIT_VEC, AR_Lock_POS   )) <= In_M2S_read(i).ARLock;
 			ForwardDataIn(high(FORWARD_BIT_VEC, AR_QoS_POS    ) downto low(FORWARD_BIT_VEC, AR_QoS_POS    )) <= In_M2S_read(i).ARQoS;
 			ForwardDataIn(high(FORWARD_BIT_VEC, AR_Region_POS ) downto low(FORWARD_BIT_VEC, AR_Region_POS )) <= In_M2S_read(i).ARRegion;
+			ForwardDataIn(high(FORWARD_BIT_VEC, AR_Port_POS   ) downto low(FORWARD_BIT_VEC, AR_Port_POS   )) <= std_logic_vector(to_unsigned(i, PORT_BITS));
 
 			Mux_In_M2S(i).Data <= ForwardDataIn;
 
-			In_S2M_read(i).ARReady <= Mux_Ready and not Full;
+			In_S2M_read(i).ARReady <= Mux_Ready; -- includes PutReady via Mux_Out_S2M.Ready
 
-			Mux_Valid <= In_M2S_read(i).ARValid and not Full;
+			Mux_Valid <= In_M2S_read(i).ARValid;
 			-- Mux_SoF   <= '1';
 			Mux_Last  <= '1';
 
@@ -431,12 +464,12 @@ begin
 			variable readResponseIndex : natural;
 		begin
 			-- Address Read assignment
-			Out_M2S_read.ARValid  <= Mux_Out_M2S.Valid;
+			Out_M2S_read.ARValid  <= Mux_Out_M2S.Valid and PutReady;
 			Out_M2S_read.ARAddr   <= Mux_Out_M2S.Data(high(FORWARD_BIT_VEC, AR_Addr_POS   ) downto low(FORWARD_BIT_VEC, AR_Addr_POS   ));
 			Out_M2S_read.ARLen    <= Mux_Out_M2S.Data(high(FORWARD_BIT_VEC, AR_Len_POS    ) downto low(FORWARD_BIT_VEC, AR_Len_POS    ));
 			Out_M2S_read.ARSize   <= Mux_Out_M2S.Data(high(FORWARD_BIT_VEC, AR_Size_POS   ) downto low(FORWARD_BIT_VEC, AR_Size_POS   ));
 			Out_M2S_read.ARBurst  <= Mux_Out_M2S.Data(high(FORWARD_BIT_VEC, AR_Burst_POS  ) downto low(FORWARD_BIT_VEC, AR_Burst_POS  ));
-			Out_M2S_read.ARID     <= Mux_Out_M2S.Data(high(FORWARD_BIT_VEC, AR_ID_POS     ) downto low(FORWARD_BIT_VEC, AR_ID_POS     ));
+			Out_M2S_read.ARID     <= to_slv(resize(IndexOut, Out_AR_ID_BITS));
 			Out_M2S_read.ARUser   <= Mux_Out_M2S.Data(high(FORWARD_BIT_VEC, AR_User_POS   ) downto low(FORWARD_BIT_VEC, AR_User_POS   ));
 			Out_M2S_read.ARCache  <= Mux_Out_M2S.Data(high(FORWARD_BIT_VEC, AR_Cache_POS  ) downto low(FORWARD_BIT_VEC, AR_Cache_POS  ));
 			Out_M2S_read.ARProt   <= Mux_Out_M2S.Data(high(FORWARD_BIT_VEC, AR_Protect_POS) downto low(FORWARD_BIT_VEC, AR_Protect_POS));
@@ -455,25 +488,18 @@ begin
 			end if;
 		end process;
 
-		process (all)
-		begin
-			Put    <= '0';
-			DataIn <= (others => '0');
-
-			for i in 0 to PORTS - 1 loop
-				if (Mux_In_M2S(i).Valid and Mux_In_S2M(i).Ready) = '1' and Full = '0' then
-
-					DataIn(In_AR_ID_BITS - 1 downto 0)                         <= In_M2S_read(i).ARID;-- ID
-					DataIn(PORT_BITS + In_AR_ID_BITS - 1 downto In_AR_ID_BITS) <= std_logic_vector(to_unsigned(i, PORT_BITS));-- Port
-					Put                                                        <= '1';
-				end if;
-			end loop;
-		end process;
+		-- The selected AR request is looked up behind the stream mux: tag = {port, ARID}.
+		-- The request is held until the OoO buffer accepts it (PutReady).
+		DataIn(In_AR_ID_BITS - 1 downto 0)                         <= resize(Mux_Out_M2S.Data(high(FORWARD_BIT_VEC, AR_ID_POS) downto low(FORWARD_BIT_VEC, AR_ID_POS)), In_AR_ID_BITS);
+		DataIn(PORT_BITS + In_AR_ID_BITS - 1 downto In_AR_ID_BITS) <= Mux_Out_M2S.Data(high(FORWARD_BIT_VEC, AR_Port_POS) downto low(FORWARD_BIT_VEC, AR_Port_POS));
+		Put <= Mux_Out_M2S.Valid and Out_S2M_read.ARReady and PutReady;
 
 		Read_idx : entity work.dstruct_OutOfOrderBuffer
 		generic map(
-			DATA_BITS => PORT_BITS + In_AR_ID_BITS,
-			NUM_INDEX => ite(NUM_OUTSTANDING_READS = 0, 2**Out_AR_ID_BITS, NUM_OUTSTANDING_READS)
+			DATA_BITS      => PORT_BITS + In_AR_ID_BITS,
+			NUM_INDEX      => ite(NUM_OUTSTANDING_READS = 0, 2**Out_AR_ID_BITS, NUM_OUTSTANDING_READS),
+			TAG_BITS       => PORT_BITS + In_AR_ID_BITS, -- tag = {port, ARID}
+			MAX_REFERENCES => NUM_OUTSTANDING_READS_PER_ID
 		)
 		port map(
 			-- INPUTS
@@ -490,7 +516,11 @@ begin
 			Got      => Got,
 			Valid    => Valid,
 			IndexIn  => resize(unsigned(Out_S2M_read.RID), IndexOut'length),
-			DataOut  => DataOut
+			DataOut  => DataOut,
+
+			PutReady => PutReady,
+			TagHit   => open,
+			TagFull  => open
 		);
 
 		Read_mux : entity work.axi4stream_Mux
@@ -507,7 +537,7 @@ begin
 			Out_M2S => Mux_Out_M2S,
 			Out_S2M => Mux_Out_S2M
 		);
-		Mux_Out_S2M.Ready <= Out_S2M_read.ARReady;
+		Mux_Out_S2M.Ready <= Out_S2M_read.ARReady and PutReady;
 	end block;
 
 

@@ -29,7 +29,8 @@ context OSVVM_AXI4.Axi4Context;
 entity TestControl is
 	generic (
 		AXI_ADDR_WIDTH : natural;
-		AXI_DATA_WIDTH : natural
+		AXI_DATA_WIDTH : natural;
+		NUM_OUTSTANDING_PER_ID : positive := 1  -- axi4_Mux NUM_OUTSTANDING_READS/WRITES_PER_ID, for test naming
 	);
 	port (
 		Clock         : in  std_logic;
