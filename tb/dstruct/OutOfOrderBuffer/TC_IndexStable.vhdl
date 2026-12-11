@@ -1,5 +1,6 @@
 -- =============================================================================
 -- Authors:
+--	Stefan Unrein (PLC2 Design GmbH)
 --
 -- Test case:   IndexOut stability
 --
