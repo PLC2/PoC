@@ -37,3 +37,17 @@ TestName TC_SameID_OutOfOrder
 simulate TC_SameID_OutOfOrder
 TestName TC_SameID_OutOfOrder_PerID4
 simulate TC_SameID_OutOfOrder [generic NUM_OUTSTANDING_PER_ID 4]
+
+# Same-ID ordering with an out-of-order subordinate and random delays (long running)
+analyze TC_SameID_OutOfOrder_randDelay.vhdl
+TestName TC_SameID_OutOfOrder_randDelay
+simulate TC_SameID_OutOfOrder_randDelay
+TestName TC_SameID_OutOfOrder_randDelay_PerID4
+simulate TC_SameID_OutOfOrder_randDelay [generic NUM_OUTSTANDING_PER_ID 4]
+#
+# Same-ID ordering with an out-of-order subordinate, random delays and write bursts of 16 beats
+analyze TC_SameID_OutOfOrder_Burst.vhdl
+TestName TC_SameID_OutOfOrder_Burst
+simulate TC_SameID_OutOfOrder_Burst
+TestName TC_SameID_OutOfOrder_Burst_PerID4
+simulate TC_SameID_OutOfOrder_Burst [generic NUM_OUTSTANDING_PER_ID 4]
